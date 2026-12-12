@@ -38,6 +38,11 @@ final class MsgModel {
     @ObservationIgnored private var server: SocketServer?
     @ObservationIgnored private(set) var store: MessageStore?
     @ObservationIgnored private var retry: DispatchWorkItem?
+    /// Prompts from outside the app's tabs (`spawn --prompt`), typed as they are once the tab's agent is running
+    /// and idle. Not saved: one still waiting when the app quits is dropped, as is one whose agent hasn't started
+    /// within `promptWait`.
+    @ObservationIgnored private var pendingPrompts: [UUID: (text: String, since: Date)] = [:]
+    static let promptWait: TimeInterval = 120
     /// Bumped when messages change, so views refresh.
     private(set) var version = 0
     private(set) var socketPath: String?
@@ -94,8 +99,12 @@ final class MsgModel {
 
     func handle(pid: pid_t, _ request: WireRequest) -> WireResponse {
         guard let store else { return WireResponse(ok: false, text: "AgentDE's messages aren't ready yet.") }
-        let sender = host?.tab(owningProcess: pid).flatMap { id in host?.tabInfo(id) }.map(Self.entry)
-        let response = Desk.handle(request, sender: sender, agents: agents, store: store)
+        let asking = host?.tab(owningProcess: pid).flatMap { id in host?.tabInfo(id) }
+        // The one request from outside the app's tabs: opening a tab speaks for no agent. The socket is yours
+        // alone (0600), so it's your own scripts asking.
+        if request.op == "spawn" { return spawn(request, from: asking, store: store) }
+        if request.op == "whoami" { return whoami(asking) }
+        let response = Desk.handle(request, sender: asking.map(Self.entry), agents: agents, store: store)
         if request.op != "list" { changed() }
         if request.op == "send", response.ok { deliver() }
         return response
@@ -103,11 +112,83 @@ final class MsgModel {
 
     private func changed() { version += 1 }
 
+    /// Opens the tab, or resumes a session (one already open is just found). A prompt from another agent is a
+    /// message from it, delivered like any other (so the agent knows it carries no user authority, and answers
+    /// it); one from outside is typed in as it is.
+    private func spawn(_ request: WireRequest, from asking: TabInfo?, store: MessageStore) -> WireResponse {
+        guard let host else { return WireResponse(ok: false, text: "AgentDE is closing.") }
+        let groups = host.allGroups.map { GroupEntry(id: $0.id.uuidString, name: $0.name, folder: $0.folder) }
+        let active = host.activeTabID.flatMap(host.tabInfo)?.groupID.uuidString
+        let plan: SpawnPlan
+        switch Spawn.plan(request, origin: asking.map { ($0.groupID.uuidString, $0.folder) }, groups: groups, active: active) {
+        case .success(let found): plan = found
+        case .failure(let error): return WireResponse(ok: false, text: error.message)
+        }
+        let id: UUID, done: String
+        switch plan {
+        case .open(let agent, let group, let folder, let title, _):
+            guard let group = UUID(uuidString: group), let opened = host.openTab(agent: agent, in: group, folder: folder, title: title) else {
+                return WireResponse(ok: false, text: "AgentDE couldn't open a \(agent) tab.")
+            }
+            (id, done) = (opened, "Opened")
+        case .resume(let session, let agent, let group, let folder, _):
+            if let open = host.allTabs.first(where: { $0.agentSession == session }) {
+                guard open.id != asking?.id else { return WireResponse(ok: false, text: "That's you.") }
+                (id, done) = (open.id, "Found")
+            } else {
+                switch host.resumeSession(session, agent: agent, in: group.flatMap(UUID.init(uuidString:)), folder: folder) {
+                case .success(let resumed): (id, done) = (resumed, "Resumed")
+                case .failure(let error): return WireResponse(ok: false, text: error.message)
+                }
+            }
+        }
+        let tab = host.tabInfo(id)
+        let name = tab?.title ?? id.uuidString
+        DebugLog.log("agentde-msg: \(done.lowercased()) tab \(id.uuidString.prefix(8))"
+                     + (asking.map { " for tab \($0.id.uuidString.prefix(8))" } ?? " from outside"), "msg")
+        if let prompt = plan.prompt {
+            if let asking {
+                var session: String?
+                if case .resume(let resumed, _, _, _, _) = plan { session = resumed }
+                // To the session as well as the tab, so it follows the session wherever it runs.
+                let recipient = AgentEntry(tab: id.uuidString, session: session ?? tab?.agentSession, name: name,
+                                           kind: tab?.agentID ?? "", present: false, busy: false)
+                store.add(prompt, from: Self.entry(asking), to: recipient)
+                changed()
+            } else {
+                pendingPrompts[id] = (prompt, Date())
+            }
+            deliver()
+        }
+        let groupName = tab.flatMap { t in groups.first { $0.id == t.groupID.uuidString } }?.name ?? "its group"
+        return WireResponse(ok: true, text: "\(done) \(name) in \(groupName), id \(id.uuidString).", tab: id.uuidString)
+    }
+
+    private func whoami(_ asking: TabInfo?) -> WireResponse {
+        guard let tab = asking else { return WireResponse(ok: false, text: "This isn't running in one of AgentDE's tabs.") }
+        let group = host?.allGroups.first { $0.id == tab.groupID }
+        let identity = TabIdentity(tab: tab.id.uuidString, group: tab.groupID.uuidString, groupName: group?.name ?? "",
+                                   folder: tab.folder, title: tab.title, agent: tab.agentID, session: tab.agentSession)
+        return WireResponse(ok: true, text: identity.json, tab: tab.id.uuidString)
+    }
+
     /// Types each waiting message into its recipient's chat when that agent is idle, through the app's guarded
     /// typing (never over a draft, a prompt, or while you're typing there); what's held back is tried again soon.
     func deliver() {
         guard let store, let host else { return }
         let agents = self.agents
+        for (id, prompt) in pendingPrompts {
+            let entry = host.tabInfo(id).map(Self.entry)
+            // Closed before its agent was ready, or an agent that never started. A busy one is waited for.
+            if entry == nil || (entry?.present == false && Date().timeIntervalSince(prompt.since) > Self.promptWait) {
+                DebugLog.log("agentde-msg: dropped the prompt for tab \(id.uuidString.prefix(8))", "msg")
+                pendingPrompts[id] = nil
+                continue
+            }
+            guard let entry, entry.present, !entry.busy, host.type(prompt.text + "\r", into: id) else { continue }
+            pendingPrompts[id] = nil
+            DebugLog.log("agentde-msg: prompt typed into tab \(id.uuidString.prefix(8))", "msg")
+        }
         for (message, tab) in Desk.deliveries(store.undelivered, agents: agents) {
             guard let id = UUID(uuidString: tab), host.type(Agents.typed(message) + "\r", into: id) else { continue }
             store.markDelivered(message.id)
@@ -115,11 +196,15 @@ final class MsgModel {
             changed()
         }
         retry?.cancel()
-        // Only messages whose agent is running can be delivered; the rest wait for it to come back.
-        guard store.undelivered.contains(where: { Desk.recipientTab(of: $0, in: agents)?.present == true }) else { return }
+        // Only messages whose agent is running can be delivered; the rest wait for it to come back. A spawned tab's
+        // agent may not be running yet, so its prompt keeps the retry going until it's typed or dropped.
+        guard !pendingPrompts.isEmpty
+                || store.undelivered.contains(where: { Desk.recipientTab(of: $0, in: agents)?.present == true }) else { return }
         let work = DispatchWorkItem { [weak self] in self?.deliver() }
         retry = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+        // A new or resumed agent never reports going idle (its state goes from none to working), so a waiting
+        // prompt is checked every 2 s, and only while one waits.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (pendingPrompts.isEmpty ? 10 : 2), execute: work)
     }
 
     /// Reads what's new in a Claude session's transcript, off the main thread.

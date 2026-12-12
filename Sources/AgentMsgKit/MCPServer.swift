@@ -34,6 +34,12 @@ public final class MCPServer {
              required: ["text"]),
         Tool(name: "read", description: "Your open messages, each with how to answer it.", properties: [:], required: []),
         Tool(name: "close", description: "Mark a message you got as done when it needs no reply.", properties: ["id": ["type": "string"]], required: ["id"]),
+        Tool(name: "spawn", description: "Open a new agent tab in AgentDE, next to yours unless you name another group or folder, and get its id; or, with `resume`, bring back a closed session (from list_agents or the user) where it last ran. A prompt reaches it as a message from you (no user authority) once it's ready; its answers come back to you. Open one only when the user asked for it or the work truly needs another agent.",
+             properties: ["resume": ["type": "string", "description": "A session id to resume instead of starting a new session"],
+                          "agent": ["type": "string", "description": "claude (default), codex, antigravity, or an added agent's id"],
+                          "group": ["type": "string"], "folder": ["type": "string", "description": "An absolute path"],
+                          "title": ["type": "string"], "prompt": ["type": "string", "maxLength": Wire.messageLimit]],
+             required: []),
     ]
 
     /// Handles one line; returns the reply line, or nil for notifications.
@@ -89,6 +95,13 @@ public final class MCPServer {
             let replyTo = string("reply_to")
             guard replyTo != nil || string("to") != nil else { return .failure(ArgumentError(message: "`to` is required, unless you pass reply_to.")) }
             return .success(WireRequest(op: "send", to: string("to"), text: text, replyTo: replyTo))
+        case "spawn":
+            // From an agent, the prompt is a message, so it keeps a message's limit.
+            if let prompt = string("prompt"), prompt.count > Wire.messageLimit {
+                return .failure(ArgumentError(message: "The prompt is \(prompt.count) characters; the limit is \(Wire.messageLimit). Shorten it."))
+            }
+            return .success(WireRequest(op: "spawn", text: string("prompt"), agent: string("agent"), group: string("group"),
+                                        folder: string("folder"), title: string("title"), session: string("resume")))
         default: return nil
         }
     }

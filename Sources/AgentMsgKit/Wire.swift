@@ -4,21 +4,33 @@ import Foundation
 /// works out who's asking from the connection itself (the peer's process, and the tab it runs in), never from
 /// anything in the request, so one tab can't speak for another.
 public struct WireRequest: Codable, Equatable {
-    /// "list", "send", "read", "close", or "take" (the hook: open messages not yet handed over, marked delivered).
+    /// "list", "send", "read", "close", "take" (the hook: open messages not yet handed over, marked delivered),
+    /// "spawn" (open a tab, or resume `session` in one; `text` is the prompt to type in), or "whoami" (the asking
+    /// tab's ids).
     public var op: String
     public var to: String?
     public var text: String?
     public var replyTo: String?
     public var id: String?
-    public init(op: String, to: String? = nil, text: String? = nil, replyTo: String? = nil, id: String? = nil) {
+    /// Spawn: the agent's id, the group (name or id), the tab's folder and title, and the session to resume.
+    public var agent: String?
+    public var group: String?
+    public var folder: String?
+    public var title: String?
+    public var session: String?
+    public init(op: String, to: String? = nil, text: String? = nil, replyTo: String? = nil, id: String? = nil,
+                agent: String? = nil, group: String? = nil, folder: String? = nil, title: String? = nil, session: String? = nil) {
         self.op = op; self.to = to; self.text = text; self.replyTo = replyTo; self.id = id
+        self.agent = agent; self.group = group; self.folder = folder; self.title = title; self.session = session
     }
 }
 
 public struct WireResponse: Codable, Equatable {
     public var ok: Bool
     public var text: String
-    public init(ok: Bool, text: String) { self.ok = ok; self.text = text }
+    /// Spawn: the new tab's id.
+    public var tab: String?
+    public init(ok: Bool, text: String, tab: String? = nil) { self.ok = ok; self.text = text; self.tab = tab }
 }
 
 public enum Wire {

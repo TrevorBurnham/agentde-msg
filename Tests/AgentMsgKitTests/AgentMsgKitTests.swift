@@ -165,7 +165,7 @@ struct MCPServerTests {
         let server = MCPServer { asked.append($0); return WireResponse(ok: true, text: "fine") }
         let tools = try! JSONSerialization.jsonObject(with: Data(server.handle(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)!.utf8)) as! [String: Any]
         let names = ((tools["result"] as? [String: Any])?["tools"] as? [[String: Any]])?.compactMap { $0["name"] as? String }
-        #expect(names == ["list_agents", "send", "read", "close"])
+        #expect(names == ["list_agents", "send", "read", "close", "spawn"])
         #expect(call(server, "send", ["to": "devenv_codex", "text": "hi"]).text == "fine")
         #expect(asked == [WireRequest(op: "send", to: "devenv_codex", text: "hi")])
         #expect(call(server, "send", ["text": "hi"]).isError)                         // no recipient
